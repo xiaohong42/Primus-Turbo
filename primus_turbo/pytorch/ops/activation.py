@@ -22,7 +22,14 @@ from primus_turbo.pytorch.kernels.activation.swiglu_impl import (
     swiglu_fwd_with_probs,
 )
 
-__all__ = ["swiglu_with_probs", "geglu_with_probs", "linear_gelu", "gelu_tanh_backward_bias"]
+__all__ = [
+    "swiglu_with_probs",
+    "geglu_with_probs",
+    "swiglu_with_probs_backward",
+    "geglu_with_probs_backward",
+    "linear_gelu",
+    "gelu_tanh_backward_bias",
+]
 
 
 class GLUWithProbs(torch.autograd.Function):
@@ -118,6 +125,93 @@ def geglu_with_probs(
             straight-through, matching ``torch.clamp``. None for no clamp.
     """
     return GLUWithProbs.apply(x, probs, row_mask, "gelu", clamp_limit)
+
+
+def _glu_with_probs_backward(
+    op: str,
+    kernel,
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    probs: torch.Tensor,
+    row_mask: Optional[torch.Tensor],
+    clamp_limit: Optional[float],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``GLUWithProbs.backward`` without the autograd context: the checks its forward makes, the backward
+    kernel, and the gradients in the shapes of ``x`` and ``probs``."""
+    # The kernels take the row stride of x for its width, and read grad_out's columns as packed.
+    if x.dim() == 0 or x.size(-1) == 0 or x.size(-1) % 2 or not x.is_contiguous():
+        raise ValueError(
+            f"{op}: x must be contiguous with an even last dim, got {tuple(x.shape)} {x.stride()}"
+        )
+    x_2d = x.view(-1, x.size(-1))
+    num_tokens, hidden = x_2d.size(0), x_2d.size(1) // 2
+    if grad_out.shape != (num_tokens, hidden) or grad_out.stride(-1) != 1 or grad_out.dtype != x.dtype:
+        raise ValueError(
+            f"{op}: grad_out must be [{num_tokens}, {hidden}] of x's dtype {x.dtype} with a unit-stride last dim, "
+            f"got {grad_out.dtype} {tuple(grad_out.shape)} {grad_out.stride()}"
+        )
+    if probs.dtype != torch.float32 or probs.numel() != num_tokens:
+        raise ValueError(
+            f"{op}: probs must be float32 with {num_tokens} entries, got {probs.dtype} {tuple(probs.shape)}"
+        )
+    if clamp_limit is not None:
+        clamp_limit = float(clamp_limit)
+        if not clamp_limit > 0.0:
+            raise ValueError(f"{op}: clamp_limit must be positive, got {clamp_limit}")
+    tensors = [grad_out, x, probs]
+    if row_mask is not None:
+        if row_mask.dim() != 1 or row_mask.numel() != num_tokens or row_mask.dtype != torch.int64:
+            raise ValueError(
+                f"{op}: row_mask must be 1-D int64 with {num_tokens} entries, got {row_mask.dtype} "
+                f"{tuple(row_mask.shape)}"
+            )
+        tensors.append(row_mask)
+    if not x.is_cuda or any(t.device != x.device for t in tensors):
+        raise ValueError(
+            f"{op}: grad_out, x, probs and row_mask must be CUDA tensors on one device, got "
+            f"{[str(t.device) for t in tensors]}"
+        )
+    grad_x, grad_probs = kernel(grad_out, x_2d, probs.reshape(-1), row_mask, clamp_limit)
+    return grad_x.view(x.shape), grad_probs.view(probs.shape)
+
+
+def swiglu_with_probs_backward(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    probs: torch.Tensor,
+    row_mask: Optional[torch.Tensor] = None,
+    clamp_limit: Optional[float] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Backward of ``swiglu_with_probs(x, probs, row_mask, clamp_limit)`` for the gradient ``grad_out`` of its
+    output. Returns ``(grad_x, grad_probs)`` in the shapes of ``x`` and ``probs``: it runs the op's backward
+    kernel, so they are the gradients autograd computes for ``x`` and ``probs``. For callers that compute an MoE
+    backward outside autograd (a closed-form backward). As in the autograd backward, the rows of ``grad_x`` that
+    ``row_mask`` leaves out are not written. Not differentiable.
+
+    Args:
+        grad_out: ``[num_tokens, n]`` gradient of the output (which ``swiglu_with_probs`` returns 2-D), of ``x``'s
+            dtype, with a unit-stride last dim.
+        x: the forward's input, contiguous, ``[..., 2 * n]`` with ``num_tokens`` rows on the GPU.
+        probs: the forward's float32 ``probs``, ``num_tokens`` of them.
+        row_mask, clamp_limit: as given to the forward.
+    """
+    return _glu_with_probs_backward(
+        "swiglu_with_probs_backward", swiglu_bwd_with_probs, grad_out, x, probs, row_mask, clamp_limit
+    )
+
+
+def geglu_with_probs_backward(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    probs: torch.Tensor,
+    row_mask: Optional[torch.Tensor] = None,
+    clamp_limit: Optional[float] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Backward of ``geglu_with_probs(x, probs, row_mask, clamp_limit)`` for the gradient ``grad_out`` of its
+    output; see ``swiglu_with_probs_backward``. Not differentiable."""
+    return _glu_with_probs_backward(
+        "geglu_with_probs_backward", geglu_bwd_with_probs, grad_out, x, probs, row_mask, clamp_limit
+    )
 
 
 class _LinearGeluFunction(torch.autograd.Function):
